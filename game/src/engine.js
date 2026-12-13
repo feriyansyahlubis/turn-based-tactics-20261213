@@ -168,12 +168,16 @@ export function forecast(b, att, def, opts) {
   const ax = o.ax == null ? att.x : o.ax, ay = o.ay == null ? att.y : o.ay;
   const tDef = terrainAt(b, def.x, def.y), tAtt = terrainAt(b, ax, ay);
   const ignoreCover = !!o.ignoreCover;
-  const dmg = Math.max(1, att.atk + (o.bonus || 0) - def.def - (ignoreCover ? 0 : tDef.def));
+  let dmg = Math.max(1, att.atk + (o.bonus || 0) - def.def - (ignoreCover ? 0 : tDef.def));
+  // Forecast must match strike(): guard halves, the boss ward cuts a third.
+  if (def.guard) dmg = Math.max(1, Math.ceil(dmg / 2));
+  if (def.boss && b.units.some(u => u.alive && u.side === 'enemy' && u.healer)) dmg = Math.max(1, Math.ceil(dmg * 2 / 3));
   const hit = clamp(att.hit + tAtt.hit - (ignoreCover ? 0 : tDef.evade) - Math.max(0, def.spd - att.spd), 35, 100);
   const crit = clamp(att.crit + (o.critBonus || 0), 0, 80);
   let counter = null;
   if (!o.noCounter && def.alive && canHitFrom(b, { ...def, x: def.x, y: def.y }, def.x, def.y, { x: ax, y: ay })) {
-    const cdmg = Math.max(1, def.atk - att.def - tAtt.def);
+    let cdmg = Math.max(1, def.atk - att.def - tAtt.def);
+    if (att.guard) cdmg = Math.max(1, Math.ceil(cdmg / 2));
     const chit = clamp(def.hit + tDef.hit - tAtt.evade - Math.max(0, att.spd - def.spd), 35, 100);
     counter = { dmg: cdmg, hit: chit, crit: def.crit };
   }
@@ -190,7 +194,7 @@ export function strike(b, att, def, opts) {
     const isCrit = b.rng() * 100 < f.crit;
     let dmg = isCrit ? Math.ceil(f.dmg * 1.7) : f.dmg;
     if (def.guard) dmg = Math.max(1, Math.ceil(dmg / 2));
-    if (def.boss && b.units.some(u => u.alive && u.side === 'enemy' && u.healer)) { dmg = Math.max(1, Math.ceil(dmg / 2)); events.push({ type: 'ward', def: def.uid, x: def.x, y: def.y }); }
+    if (def.boss && b.units.some(u => u.alive && u.side === 'enemy' && u.healer)) { dmg = Math.max(1, Math.ceil(dmg * 2 / 3)); events.push({ type: 'ward', def: def.uid, x: def.x, y: def.y }); }
     def.hp -= dmg;
     events.push({ type: 'hit', att: att.uid, def: def.uid, dmg, crit: isCrit, x: def.x, y: def.y });
     if (o.poison && def.hp > 0) { def.poison = 3; events.push({ type: 'poisoned', def: def.uid, x: def.x, y: def.y }); }
@@ -219,7 +223,7 @@ export function strike(b, att, def, opts) {
 
 function maybePhase2(b, u, events) {
   if (u.kind === 'tyrant' && u.phase === 1 && u.hp <= u.maxhp / 2) {
-    u.phase = 2; u.atk += 4; u.spd += 3; u.move += 1;
+    u.phase = 2; u.atk += 3; u.spd += 3; u.move += 1;
     events.push({ type: 'phase2', def: u.uid, x: u.x, y: u.y, text: 'THE TYRANT IGNITES!' });
     b.log.push('The Pyre Tyrant ignites — faster and fiercer!');
   }
@@ -339,6 +343,16 @@ export function planTurn(b, unit, rng, noise) {
       const s = seizeTiles(b);
       if (s.length) score -= Math.min(...s.map(p => Math.abs(p.x - n.x) + Math.abs(p.y - n.y))) * 4;
       if (b.grid[n.y][n.x] === 'S') score += 200;
+    }
+    if (b.map.objective === 'seize' && unit.side === 'enemy') {
+      // Defenders hold the Banner Point: standing on it blocks the seize.
+      const s = seizeTiles(b);
+      if (s.length) {
+        const dS = Math.min(...s.map(p => Math.abs(p.x - n.x) + Math.abs(p.y - n.y)));
+        score -= dS * 2.6;
+        if (b.grid[n.y][n.x] === 'S') score += 90;
+        else if (dS === 1) score += 26;
+      }
     }
     if (unit.hp / unit.maxhp < 0.3 && t.heal) score += 30;        // retreat to fort
     consider(score, { dest: n, target: null });

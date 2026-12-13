@@ -13,14 +13,15 @@ Six heroes. Five battlefields. One banner that will not burn.
 Serve the `game/` folder with any static server (or open `game/index.html`) in desktop Chrome.
 
 - **Turn order:** units act fastest-first (SPD) — the bar at the top always shows who is next.
-- **Move:** blue tiles show where the active hero can go (terrain costs); the red rim is attack reach. Hover shows the path.
+- **Deploy:** before each battle, click a hero then a green tile to rearrange your formation (swap or move), then Begin.
+- **Move:** bright blue tiles show where the active hero can go (terrain costs); the red rim is attack reach. Hover shows the path — hover an enemy in reach to preview the combat forecast from the best tile.
 - **Attack:** after moving, click a red enemy for the combat forecast (damage, hit %, crit %, counterattack), click again to strike.
 - **Terrain matters:** forest/ruin cover, high ground (+hit, +1 range), wayforts heal, water and walls block, roads are fast.
 - **Abilities [Q]:** Shield Wall, Thorn Volley (3×3), Ember Nova (cross AoE), Tide Mend (heal), Gale Charge (dash-strike), Venom Strike (poison).
-- **Danger zone [G]** shows every tile enemies can hit next turn. **Undo** a move before acting. **Tab** inspects enemies, **E** ends the turn, **P** pauses, **M** mutes, **H** opens help.
+- **Danger zone [G]** shows every tile enemies can hit next turn. **Undo [U]** a move before acting, **F** drinks a draught. Hold **Space** (or the 2× button) to fast-forward enemy turns. **Tab** inspects enemies, **E** ends the turn, **P** pauses, **M** mutes, **H** opens help. Level-up boons are chosen with **1/2/3**.
 - **Campaign:** 5 chapters with varied objectives (rout / seize-and-hold / survive / boss), XP and level-up boon choices, gold and a war-camp shop between battles, progress saved in `localStorage`.
 
-Keyboard (WASD/arrows + Enter/Esc) and mouse/touch are both fully supported. All art is drawn in canvas, all sound is WebAudio-synthesised — everything is original and offline.
+Keyboard (WASD/arrows + Enter/Esc, including menus, deployment, boons and the end screen) and mouse/touch are both fully supported. All art is drawn in canvas, all sound is WebAudio-synthesised — everything is original and offline.
 
 ## Structure
 

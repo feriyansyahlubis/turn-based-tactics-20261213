@@ -6,7 +6,7 @@ import { HEROES, MAPS, SHOP, LEVEL_CHOICES } from './data.js';
 import {
   W, H, key, dist, createBattle, activeUnit, advance, beginTurn, moveRange,
   attackTilesFrom, canHitFrom, forecast, strike, gainXp, planTurn, dangerZone,
-  checkEnd, unitAt, makeRng,
+  checkEnd, unitAt, makeRng, terrainAt,
 } from './engine.js';
 import { Juice, drawBattle, drawTitle, drawCampaign, drawShop, drawHelp, cx, cy, TILE, BX, BY, lerp, easeInOut } from './render.js';
 import { Sound } from './audio.js';
@@ -24,7 +24,14 @@ function freshCampaign() {
 function loadCampaign() {
   try {
     const raw = localStorage.getItem('ember-banner-save');
-    if (raw) return { ...freshCampaign(), ...JSON.parse(raw) };
+    if (raw) {
+      const c = { ...freshCampaign(), ...JSON.parse(raw) };
+      if (!c.heroes || typeof c.heroes !== 'object') c.heroes = {};
+      if (!Array.isArray(c.bought)) c.bought = [];
+      for (const k of ['unlocked', 'gold', 'potions', 'score']) if (!Number.isFinite(c[k])) c[k] = freshCampaign()[k];
+      c.potions = Math.max(0, Math.min(5, c.potions));
+      return c;
+    }
   } catch (e) { /* private mode: play without saving */ }
   return freshCampaign();
 }
@@ -42,6 +49,7 @@ const st = {
   animPos: new Map(), flashUnit: new Map(), levelQueue: [], shopMsg: '',
   juice: new Juice(), sound: new Sound(), campaign, score: campaign.score || 0, displayScore: campaign.score || 0,
   titleParty: null, frozen: false, attempt: 0, movedFrom: null, lastRound: 0,
+  ffHeld: false, ffToggle: false, deployZone: null, deploySel: null, battleGen: 0, battleFinished: false,
 };
 st.sound.muted = !!campaign.muted;
 st.titleParty = HEROES.map((h, i) => ({
@@ -49,7 +57,8 @@ st.titleParty = HEROES.map((h, i) => ({
   color: h.color, accent: h.accent, facing: 1, hp: h.hp, maxhp: h.hp, level: 1, poison: 0, guard: false,
 }));
 window.__EMBER__ = st;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const speedFactor = () => ((st.ffHeld || st.ffToggle) && st.phase === 'enemy' ? 2.6 : 1);
+const sleep = ms => new Promise(r => setTimeout(r, ms / speedFactor()));
 const say = s => { if (statusEl) statusEl.textContent = s; };
 
 function showBanner(title, sub, dur) {
@@ -59,13 +68,57 @@ function showBanner(title, sub, dur) {
 
 // ---- battle setup -----------------------------------------------------------
 function startBattle(mapIndex) {
+  st.battleGen++; // invalidate any async loop still running for the old battle
   st.battle = createBattle(mapIndex, campaign, seedParam + mapIndex * 131 + st.attempt * 17);
   st.screen = 'battle'; st.battleTime = 0; st.showEnd = false; st.paused = false;
   st.showDanger = false; st.danger = null; st.levelQueue = []; st.lastRound = 0;
+  st.battleFinished = false; st.animating = false; st.forecast = null; st.forecastTarget = null;
   st.battle.log.push(st.battle.map.intro);
   showBanner(st.battle.map.title, st.battle.map.objectiveText, 2.2);
-  say(st.battle.map.title + '. ' + st.battle.map.objectiveText);
+  say(st.battle.map.title + '. ' + st.battle.map.objectiveText + ' Deploy your heroes, then begin.');
+  setupDeploy();
+}
+
+// Deployment: heroes may rearrange inside the green zone (swap or move)
+// before the first turn. Zone = passable tiles within 2 of any hero start.
+function setupDeploy() {
+  const b = st.battle;
+  st.phase = 'deploy'; st.deploySel = null; st.reach = null; st.actionTiles = null;
+  st.deployZone = new Set();
+  for (const h of b.units.filter(u => u.side === 'hero'))
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
+      if (Math.abs(x - h.x) + Math.abs(y - h.y) <= 2 && terrainAt(b, x, y).cost < 99) {
+        const occ = unitAt(b, x, y);
+        if (!occ || occ.side === 'hero') st.deployZone.add(key(x, y));
+      }
+  const first = b.units.find(u => u.side === 'hero');
+  st.cursor = { x: first.x, y: first.y }; st.inspectUid = first.uid;
+  refreshDanger();
+}
+function beginBattle() {
+  if (st.phase !== 'deploy' || !st.battle) return;
+  st.deployZone = null; st.deploySel = null;
+  st.sound.confirm();
+  showBanner('⚔ BATTLE!', st.battle.map.objectiveText, 1.3);
+  say('Battle begins. ' + st.battle.map.objectiveText);
   runTurns();
+}
+function deployClick(tile) {
+  const b = st.battle, occ = unitAt(b, tile.x, tile.y);
+  if (occ && occ.side === 'hero' && !(st.deploySel && st.deploySel !== occ.uid && st.deployZone.has(key(tile.x, tile.y)))) {
+    st.deploySel = occ.uid; st.inspectUid = occ.uid; st.sound.select();
+    say(`${occ.name} selected — click a green tile to move or swap.`);
+    return;
+  }
+  if (!st.deploySel || !st.deployZone.has(key(tile.x, tile.y))) return;
+  const sel = b.units.find(u => u.uid === st.deploySel);
+  if (!sel) return;
+  if (occ && occ.side === 'hero') { const ox = sel.x, oy = sel.y; sel.x = occ.x; sel.y = occ.y; occ.x = ox; occ.y = oy; }
+  else if (!occ) { sel.x = tile.x; sel.y = tile.y; }
+  else return;
+  st.juice.burst(cx(sel.x), cy(sel.y) - 10, 16, ['#8dffab', '#ffffff'], 130, 0.6, 120, 3.6);
+  st.sound.select();
+  say(`${sel.name} deployed. Click another hero, or begin the battle.`);
 }
 
 function setupHeroPhase() {
@@ -81,6 +134,29 @@ function setupHeroPhase() {
   say(`${u.name}'s turn. Click a blue tile to move.`);
 }
 function refreshDanger() { if (st.showDanger && st.battle) st.danger = dangerZone(st.battle); }
+
+// In move phase, hovering an enemy inside attack reach previews the forecast
+// from the best reachable tile that can hit it (and the path to that tile).
+function updateForecastPreview(tile) {
+  if (st.phase !== 'move' || !st.reach || !st.battle) return;
+  const b = st.battle, u = activeUnit(b);
+  const occ = tile && unitAt(b, tile.x, tile.y);
+  if (!u || !occ || occ.side !== 'enemy' || !st.threatTiles || !st.threatTiles.has(key(occ.x, occ.y))) {
+    if (st.forecastTarget) { st.forecast = null; st.forecastTarget = null; }
+    return;
+  }
+  let best = null;
+  for (const n of st.reach.values()) {
+    if (!canHitFrom(b, u, n.x, n.y, occ)) continue;
+    const f = forecast(b, u, occ, { ax: n.x, ay: n.y });
+    const score = f.dmg * f.hit - (f.counter ? f.counter.dmg * f.counter.hit * 0.7 : 0) + (f.kill ? 400 : 0) - n.cost;
+    if (!best || score > best.score) best = { score, f, node: n };
+  }
+  if (best) {
+    st.forecast = best.f; st.forecastTarget = occ; st.inspectUid = occ.uid;
+    st.hoverPath = best.node.path.length > 1 ? best.node.path : null;
+  }
+}
 
 // ---- animation helpers -------------------------------------------------------
 async function tweenUnit(u, path, speed) {
@@ -119,15 +195,16 @@ function projectile(from, to, color) {
     setTimeout(() => {
       const f = i / steps;
       st.juice.burst(lerp(cx(from.x), cx(to.x), f), lerp(cy(from.y) - 14, cy(to.y) - 14, f) - Math.sin(f * Math.PI) * 34, 2, [color, '#ffffff'], 26, 0.32, 0, 3.4);
-    }, i * 17);
+    }, i * 17 / speedFactor());
   }
-  return sleep(steps * 17);
+  return sleep(steps * 17); // sleep() already divides by speedFactor
 }
 
 // Animate engine events: hits, crits, misses, heals, deaths, level-ups.
 async function animateEvents(events, attacker) {
   for (const ev of events) {
     const b = st.battle;
+    if (!b) return; // battle abandoned mid-animation
     const def = b.units.find(u => u.uid === ev.def);
     const att = b.units.find(u => u.uid === ev.att) || attacker;
     const px = cx(ev.x), py = cy(ev.y);
@@ -181,6 +258,9 @@ async function animateEvents(events, attacker) {
       st.juice.float(px, py - 66, '⛨ WARDED', '#c9a8ff', 18);
     }
   }
+  // Boon choices are modal: no further turns run behind the level-up screen,
+  // and consecutive level-ups are chosen one after another.
+  while (st.levelQueue.length && st.battle) await new Promise(r => setTimeout(r, 90));
 }
 
 function queueLevelChoice(unit) {
@@ -202,9 +282,11 @@ function applyBoon(unit, id) {
 
 // ---- turn engine --------------------------------------------------------------
 async function runTurns() {
-  const b = st.battle;
+  const b = st.battle, gen = st.battleGen;
   if (!b || st.frozen) return;
+  const stale = () => gen !== st.battleGen || st.battle !== b;
   while (b && !b.over) {
+    if (stale()) return;
     const u = activeUnit(b);
     if (!u) break;
     if (b.round !== st.lastRound) {
@@ -214,6 +296,7 @@ async function runTurns() {
     st.animating = true;
     const upEvents = beginTurn(b, u);
     if (upEvents.length) await animateEvents(upEvents, u);
+    if (stale()) return;
     checkEnd(b);
     if (b.over) break;
     if (!u.alive) { u.acted = true; advance(b); continue; }
@@ -226,9 +309,11 @@ async function runTurns() {
     st.phase = 'enemy'; st.reach = null; st.forecast = null; st.forecastTarget = null;
     st.inspectUid = u.uid; st.cursor = { x: u.x, y: u.y };
     await sleep(340);
+    if (stale()) return;
     const plan = planTurn(b, u, b.rng, 2);
     if (plan) {
       await tweenUnit(u, plan.dest.path);
+      if (stale()) return;
       u.x = plan.dest.x; u.y = plan.dest.y;
       if (plan.healTarget && plan.healTarget.alive) {
         const amt = Math.min(14, plan.healTarget.maxhp - plan.healTarget.hp);
@@ -240,21 +325,25 @@ async function runTurns() {
         await animateEvents(strike(b, u, plan.target, { poison: !!u.poisoner }), u);
       }
     }
+    if (stale()) return;
     u.acted = true;
     checkEnd(b);
     refreshDanger();
     advance(b);
   }
-  finishBattle();
+  if (!stale()) finishBattle();
 }
 
 async function endHeroTurn() {
-  const b = st.battle, u = activeUnit(b);
+  const b = st.battle;
+  if (!b) return;
+  const u = activeUnit(b);
   if (u) {
     if (b.grid[u.y][u.x] === 'S') { b.seizePending = u.uid; b.log.push(`${u.name} holds the Banner Point — survive the round!`); }
     u.acted = true;
   }
   st.phase = 'enemy'; st.forecast = null; st.forecastTarget = null; st.actionTiles = null;
+  refreshDanger(); // a kill this turn shrinks the danger zone immediately
   checkEnd(b);
   advance(b);
   await runTurns();
@@ -262,7 +351,9 @@ async function endHeroTurn() {
 
 function finishBattle() {
   const b = st.battle;
-  if (!b || !b.over) return;
+  if (!b || !b.over || st.battleFinished) return; // never pay out twice
+  st.battleFinished = true;
+  const gen = st.battleGen;
   st.animating = false;
   // persist hero growth as bonuses over base stats
   for (const u of b.units.filter(x => x.side === 'hero')) {
@@ -283,6 +374,7 @@ function finishBattle() {
   campaign.score = st.score;
   save();
   setTimeout(() => {
+    if (gen !== st.battleGen || st.battle !== b) return;
     st.showEnd = true;
     if (win) { st.sound.victory(); st.juice.embers(200, 500, 880, 240, 90); }
     else st.sound.defeat();
@@ -313,6 +405,7 @@ async function heroAttack(target, opts) {
   gainXp(b, u, 12, events);
   await animateEvents(events, u);
   st.animating = false;
+  if (st.battle !== b) return;
   checkEnd(b);
   if (b.over) { finishBattle(); return; }
   await endHeroTurn();
@@ -367,6 +460,7 @@ async function heroAbilityAt(tile) {
   }
   await animateEvents(events, u);
   st.animating = false; st.abilityMode = null;
+  if (st.battle !== b) return;
   checkEnd(b);
   if (b.over) { finishBattle(); return; }
   await endHeroTurn();
@@ -382,8 +476,10 @@ async function heroShieldWall() {
   st.juice.float(cx(u.x), cy(u.y) - 58, '⛨ SHIELD WALL', '#9fd8ff', 26);
   st.sound.confirm();
   u.cd = u.ability.cd;
-  gainXp(b, u, 10, []);
+  const events = [];
+  gainXp(b, u, 10, events);
   await sleep(620);
+  await animateEvents(events, u);
   st.animating = false;
   await endHeroTurn();
 }
@@ -391,6 +487,8 @@ async function heroShieldWall() {
 function startAbility() {
   const b = st.battle, u = activeUnit(b);
   if (!u || u.side !== 'hero' || u.cd > 0 || st.animating) return;
+  if (st.phase === 'ability') { cancelAbility(); return; }
+  if (st.phase !== 'action') { say('Move first — abilities are used after moving.'); return; }
   const id = u.ability.id;
   if (id === 'shieldwall') { heroShieldWall(); return; }
   st.abilityMode = id; st.phase = 'ability'; st.forecast = null; st.forecastTarget = null;
@@ -441,7 +539,7 @@ async function handleButton(id) {
   if (id === 'pause') { st.paused = true; return; }
   if (id === 'resume') { st.paused = false; return; }
   if (id === 'restart' || id === 'retry') { st.paused = false; st.attempt++; startBattle(st.battle.mapIndex); return; }
-  if (id === 'quit' || id === 'campaign') { st.paused = false; st.screen = 'campaign'; st.battle = null; return; }
+  if (id === 'quit' || id === 'campaign') { st.paused = false; st.battleGen++; st.screen = 'campaign'; st.battle = null; st.levelQueue = []; return; }
   if (id === 'start') { st.screen = 'campaign'; st.sound.confirm(); return; }
   if (id === 'title') { st.screen = 'title'; return; }
   if (id === 'shop') { st.screen = 'shop'; st.shopMsg = ''; return; }
@@ -449,6 +547,8 @@ async function handleButton(id) {
   if (id.startsWith('buy:')) {
     const item = SHOP.find(s => s.id === id.slice(4));
     if (!item || campaign.gold < item.price) return;
+    if (item.kind !== 'potion' && campaign.bought.includes(item.id)) return;
+    if (item.kind === 'potion' && campaign.potions >= 5) { st.shopMsg = 'Draught pouch is full (5).'; return; }
     campaign.gold -= item.price;
     if (item.kind === 'potion') campaign.potions = Math.min(5, campaign.potions + 1);
     else {
@@ -474,13 +574,15 @@ async function handleButton(id) {
     else { st.attempt = 0; startBattle(idx + 1); }
     return;
   }
+  if (id === 'begin') { beginBattle(); return; }
+  if (id === 'ff') { st.ffToggle = !st.ffToggle; st.sound.select(); say(st.ffToggle ? 'Enemy turns fast-forward 2x.' : 'Enemy turns at normal speed.'); return; }
   if (!st.battle || st.animating) return;
   const u = activeUnit(st.battle);
   if (id === 'ability') startAbility();
   else if (id === 'undo' && st.phase === 'action' && st.movedFrom && u) {
     u.x = st.movedFrom.x; u.y = st.movedFrom.y;
     setupHeroPhase(); st.sound.cancel();
-  } else if (id === 'potion' && u && campaign.potions > 0) {
+  } else if (id === 'potion' && u && u.side === 'hero' && st.phase !== 'deploy' && campaign.potions > 0 && u.hp < u.maxhp) {
     campaign.potions--; save();
     const amt = Math.min(12, u.maxhp - u.hp); u.hp += amt;
     st.juice.burst(cx(u.x), cy(u.y) - 10, 24, ['#ffb347', '#7ef0c9'], 120, 0.8, -120, 4);
@@ -500,6 +602,7 @@ async function handleTile(tile) {
   if (!b || st.animating || st.paused || b.over || st.levelQueue.length) return;
   const u = activeUnit(b);
   st.cursor = tile;
+  if (st.phase === 'deploy') { deployClick(tile); return; }
   const occ = unitAt(b, tile.x, tile.y);
   if (!u || u.side !== 'hero') { if (occ) st.inspectUid = occ.uid; return; }
   if (st.phase === 'move') {
@@ -550,6 +653,7 @@ canvas.addEventListener('pointermove', e => {
       if (st.phase === 'move' && st.reach) {
         const node = st.reach.get(key(tile.x, tile.y));
         st.hoverPath = node && node.path.length > 1 ? node.path : null;
+        updateForecastPreview(tile);
       } else st.hoverPath = null;
     }
   }
@@ -568,14 +672,44 @@ canvas.addEventListener('pointerdown', async e => {
 window.addEventListener('keydown', async e => {
   const k = e.key;
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(k)) e.preventDefault();
+  if (e.repeat && !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'w', 'a', 's', 'd', 'W', 'A', 'S', 'D'].includes(k)) {
+    if (k === ' ' && st.screen === 'battle' && (st.animating || st.phase === 'enemy')) st.ffHeld = true;
+    return;
+  }
   st.sound.ensure();
   if (k === 'm' || k === 'M') { await handleButton('mute'); return; }
   if (st.screen === 'help') { if (k === 'Escape' || k === 'h' || k === 'H' || k === 'Enter') st.screen = st.prevScreen || 'title'; return; }
   if (k === 'h' || k === 'H') { await handleButton('help'); return; }
   if (st.screen === 'title' && (k === 'Enter' || k === ' ')) { await handleButton('start'); return; }
+  if (st.screen === 'campaign') {
+    if (k >= '1' && k <= '5' && Number(k) - 1 <= campaign.unlocked) await handleButton('map' + (Number(k) - 1));
+    else if (k === 's' || k === 'S') await handleButton('shop');
+    else if (k === 'Escape') await handleButton('title');
+    return;
+  }
+  if (st.screen === 'shop') { if (k === 'Escape' || k === 'Enter') await handleButton('campaign'); return; }
   if (st.screen !== 'battle' || !st.battle) return;
-  if (k === 'p' || k === 'P' || (k === 'Escape' && st.paused)) { st.paused = !st.paused; return; }
-  if (st.paused || st.animating || st.levelQueue.length) return;
+  if (st.levelQueue.length) { // boon modal is keyboard-operable: 1 / 2 / 3
+    const item = st.levelQueue[0];
+    const idx = ['1', '2', '3'].indexOf(k);
+    if (idx >= 0 && item.choices[idx]) await handleButton('boon:' + item.choices[idx].id);
+    return;
+  }
+  if (st.battle.over && st.showEnd) { // end screen: Enter = primary, Esc = Vale
+    if (k === 'Enter' || k === ' ') await handleButton(st.battle.over === 'victory' ? 'next' : 'retry');
+    else if (k === 'Escape') await handleButton('campaign');
+    return;
+  }
+  if (st.paused) {
+    if (k === 'p' || k === 'P' || k === 'Escape' || k === 'Enter') st.paused = false;
+    else if (k === 'r' || k === 'R') await handleButton('restart');
+    else if (k === 'q' || k === 'Q') await handleButton('quit');
+    return;
+  }
+  if (k === 'p' || k === 'P') { st.paused = true; return; }
+  if (k === ' ' && (st.animating || st.phase === 'enemy')) { st.ffHeld = true; return; } // hold Space: fast-forward
+  if (st.phase === 'deploy' && (k === ' ' || k === 'b' || k === 'B')) { beginBattle(); return; }
+  if (st.animating) return;
   const dirs = { ArrowUp: [0, -1], w: [0, -1], W: [0, -1], ArrowDown: [0, 1], s: [0, 1], S: [0, 1], ArrowLeft: [-1, 0], a: [-1, 0], A: [-1, 0], ArrowRight: [1, 0], d: [1, 0], D: [1, 0] };
   if (k === 'g' || k === 'G') { await handleButton('danger'); return; }
   if (dirs[k]) {
@@ -583,6 +717,7 @@ window.addEventListener('keydown', async e => {
     if (st.phase === 'move' && st.reach) {
       const node = st.reach.get(key(st.cursor.x, st.cursor.y));
       st.hoverPath = node && node.path.length > 1 ? node.path : null;
+      updateForecastPreview(st.cursor);
     }
     st.sound.select();
     return;
@@ -602,9 +737,13 @@ window.addEventListener('keydown', async e => {
     if (next) { st.inspectUid = next.uid; st.cursor = { x: next.x, y: next.y }; st.sound.select(); }
     return;
   }
-  if (k === 'e' || k === 'E') { await handleButton('wait'); return; }
+  if (k === 'e' || k === 'E') { if (st.phase !== 'deploy') await handleButton('wait'); return; }
   if (k === 'q' || k === 'Q') { await handleButton('ability'); return; }
+  if (k === 'f' || k === 'F') { await handleButton('potion'); return; }
+  if (k === 'u' || k === 'U') { await handleButton('undo'); return; }
 });
+
+window.addEventListener('keyup', e => { if (e.key === ' ') st.ffHeld = false; });
 
 // ---- staged screenshot scenes (real game state, deterministic) ------------------
 function stageShot(name) {
@@ -617,24 +756,26 @@ function stageShot(name) {
   const hero = id => b.units.find(u => u.kind === id);
   const foes = b.units.filter(u => u.side === 'enemy');
   if (name === 'battle') {
-    // mid-battle at the ford: Kael about to strike, forecast + danger shown
-    const spots = { aldan: [7, 5], mira: [5, 3], kael: [8, 5], liora: [6, 7], juno: [9, 7], vex: [10, 4] };
+    // Vex's turn at the ford, BEFORE moving: bright blue move range, red
+    // attack reach beyond it, forecast preview on the cultist, turn order.
+    const spots = { aldan: [7, 6], mira: [5, 3], kael: [5, 7], liora: [4, 6], juno: [8, 7], vex: [6, 5] };
     for (const [id, [x, y]] of Object.entries(spots)) { const u = hero(id); u.x = x; u.y = y; }
     const fspots = [[11, 4], [12, 6], [13, 3], [11, 7], [10, 5], [12, 2], [14, 7]];
     foes.forEach((f, i) => { if (fspots[i]) { f.x = fspots[i][0]; f.y = fspots[i][1]; } f.hp = Math.max(6, f.hp - (i * 4) % 13); });
-    hero('aldan').hp = 26; hero('juno').hp = 19; hero('vex').poison = 2;
-    const kael = hero('kael');
-    b.activeUid = kael.uid; b.round = 3;
-    b.queue = [kael.uid, ...b.units.filter(u => u.alive && u.uid !== kael.uid).sort((a, c) => c.spd - a.spd).map(u => u.uid)];
-    st.phase = 'action'; st.movedFrom = { x: 7, y: 5 };
-    st.actionTiles = attackTilesFrom(b, kael, kael.x, kael.y);
+    hero('aldan').hp = 26; hero('juno').hp = 19; hero('kael').hp = 17;
+    const mira = hero('vex'); // fastest hero: legitimately first in turn order
+    b.activeUid = mira.uid; b.round = 3;
+    b.queue = [mira.uid, ...b.units.filter(u => u.alive && u.uid !== mira.uid).sort((a, c) => c.spd - a.spd).map(u => u.uid)];
+    st.phase = 'move'; st.movedFrom = null;
+    st.reach = moveRange(b, mira);
+    st.threatTiles = new Set();
+    for (const n of st.reach.values()) for (const t of attackTilesFrom(b, mira, n.x, n.y)) st.threatTiles.add(key(t.x, t.y));
     const target = foes.find(f => f.x === 10 && f.y === 5);
-    st.forecast = forecast(b, kael, target); st.forecastTarget = target; st.inspectUid = target.uid;
-    st.cursor = { x: 10, y: 5 }; st.showDanger = true; st.danger = dangerZone(b);
-    b.log.push('Juno Gale charges the raider line!', 'Mira Thornvale snipes from the high ground.', 'Kael Emberhand raises his cinder staff…');
-    st.juice.embers(60, 160, 820, 540, 46);
-    st.juice.burst(cx(10), cy(5) - 14, 26, ['#ff7a3c', '#ffb347', '#ffffff'], 280, 0.9, 300, 4.6);
-    st.juice.float(cx(10), cy(5) - 64, 'CRIT 17!', '#ffd166', 36);
+    st.cursor = { x: 10, y: 5 };
+    updateForecastPreview(st.cursor);
+    st.showDanger = false; st.danger = null;
+    b.log.push('Juno Gale charges the raider line!', 'Mira Thornvale snipes from the trees.', 'Vex Marlowe sizes up the cultist…');
+    st.juice.embers(60, 160, 820, 540, 40);
   } else if (name === 'aoe') {
     const spots = { aldan: [6, 5], mira: [7, 3], kael: [8, 5], liora: [9, 6], juno: [10, 4], vex: [5, 7] };
     for (const [id, [x, y]] of Object.entries(spots)) { const u = hero(id); u.x = x; u.y = y; }
